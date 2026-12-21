@@ -12932,11 +12932,16 @@ struct state_functions {
 
 		update_disruption_web();
 
-		for (auto i = st.dead_units.begin(); i != st.dead_units.end();) {
-			unit_t* u = &*i++;
-			iscript_flingy = u;
-			iscript_unit = u;
-			co_await ctx.main_wkr.schedule(update_dead_unit(ctx, u));
+		// Dead-unit cleanup is per-unit and independent → threadpool
+		{
+			std::vector<hce::awt<void>> awts;
+			for (auto i = st.dead_units.begin(); i != st.dead_units.end();) {
+				unit_t* u = &*i++;
+				iscript_flingy = u;
+				iscript_unit = u;
+				awts.push_back(hce::threadpool::schedule(update_dead_unit(ctx, u)));
+			}
+			for (auto& awt : awts) co_await std::move(awt);
 		}
 
 		// Movement is still sequential for determinism (pathfinder / unit finder / collisions).
@@ -12950,9 +12955,15 @@ struct state_functions {
         co_await hce::yield<void>(); 
 
 		if (update_tiles) {
+			// Vision refresh is per-revealer and mostly local → threadpool
+			std::vector<hce::awt<void>> awts;
 			for (unit_t* u : ptr(st.map_revealer_units)) {
-				refresh_unit_vision(u);
+				awts.push_back(hce::threadpool::schedule([this, u]() -> hce::co<void> {
+					refresh_unit_vision(u);
+					co_return;
+				}()));
 			}
+			for (auto& awt : awts) co_await std::move(awt);
 		}
 
 		// Sprite + cloak timer updates are largely independent → threadpool
@@ -13029,19 +13040,32 @@ struct state_functions {
 	}
 
 	hce::co<void> update_bullets(hce_context& ctx) {
-		// Bullet movement/collision detection can be parallelized later;
-		// damage application stays ordered for determinism. For now sequential on main_wkr.
+		// Sprite visibility + iscript are per-bullet and independent → threadpool.
+		// bullet_execute (movement + damage) stays sequential for determinism.
+		{
+			std::vector<hce::awt<void>> awts;
+			for (auto i = st.active_bullets.begin(); i != st.active_bullets.end();) {
+				bullet_t* b = &*i++;
+				awts.push_back(hce::threadpool::schedule([this, b]() -> hce::co<void> {
+					iscript_bullet = b;
+					iscript_flingy = b;
+					if (b->sprite) {
+						if (!us_hidden(b)) set_sprite_visibility(b->sprite, tile_visibility(b->sprite->position));
+						if (!iscript_execute_sprite(b->sprite)) b->sprite = nullptr;
+					}
+					co_return;
+				}()));
+			}
+			for (auto& awt : awts) co_await std::move(awt);
+		}
+
 		for (auto i = st.active_bullets.begin(); i != st.active_bullets.end();) {
 			bullet_t* b = &*i++;
 			iscript_bullet = b;
 			iscript_flingy = b;
-			if (b->sprite) {
-				if (!us_hidden(b)) set_sprite_visibility(b->sprite, tile_visibility(b->sprite->position));
-				if (!iscript_execute_sprite(b->sprite)) b->sprite = nullptr;
-			}
 			if (!b->sprite && b->bullet_state != bullet_t::state_dying) error("non-dying bullet has null sprite");
 			bullet_execute(b);
-			co_await hce::yield<void>(); // cooperative yield point
+			co_await hce::yield<void>();
 		}
 		iscript_bullet = nullptr;
 		iscript_flingy = nullptr;
