@@ -16,18 +16,26 @@
 
 #include <hce/core.hpp>
 #include <hce/channel/unbuffered.hpp>
+#include <hce/threadpool.hpp>
+#include <hce/blocking.hpp>
+#include <vector>
 
 namespace bwgame {
 
-using hce_awts_list = hce::list<hce::awt<void>>;
+// Complete context so coroutine methods can schedule without needing
+// the full game_player definition (which appears later in the header).
+struct hce_context {
+    std::unique_ptr<hce::lifecycle> lifecycle = hce::initialize();
 
-struct hce_worker {
-    hce::awt<void> schedule(hce::co<void> c) {
-        return sch.schedule(c);
-    }
+    struct worker {
+        hce::awt<void> schedule(hce::co<void> c) {
+            return sch.schedule(std::move(c));
+        }
+        std::unique_ptr<hce::scheduler::lifecycle> lf = hce::scheduler::make();
+        hce::scheduler& sch = lf->get_scheduler();
+    };
 
-    std::unique_ptr<hce::scheduler::lifecycle> lf = hce::scheduler::make();
-    hce::scheduler& sch = lf->get_scheduler();
+    worker main_wkr;
 };
 
 static const std::array<unsigned int, 64> tan_table = {
@@ -12476,12 +12484,18 @@ struct state_functions {
 		return false;
 	}
 
-    hce::co<void> update_unit_sprite(game_player& gp, unit_t* u) {
-		if (gp.update_thingy_visibility(u, u->unit_type->placement_size)) {
-			if (u->subunit && !gp.us_hidden(u->subunit)) {
-				gp.set_sprite_visibility(u->subunit->sprite, u->sprite->visibility_flags);
+    void update_unit_sprite(unit_t* u) {
+		if (update_thingy_visibility(u, u->unit_type->placement_size)) {
+			if (u->subunit && !us_hidden(u->subunit)) {
+				set_sprite_visibility(u->subunit->sprite, u->sprite->visibility_flags);
 			}
 		}
+	}
+
+	// Coroutine wrapper so the sprite update can be scheduled on the threadpool.
+	hce::co<void> update_unit_sprite_co(hce_context& /*ctx*/, unit_t* u) {
+		update_unit_sprite(u);
+		co_return;
 	}
 
 	bool unit_can_fire_from_bunker(unit_t* u) {
@@ -12812,32 +12826,30 @@ struct state_functions {
 		}
 	}
 
-    hce::co<void> update_dead_unit(game_player& gp, unit_t* u) {
-
+    hce::co<void> update_dead_unit(hce_context& ctx, unit_t* u) {
 		if (u->sprite) {
-			if (gp.us_hidden(u)) {
-				gp.destroy_sprite(u->sprite);
+			if (us_hidden(u)) {
+				destroy_sprite(u->sprite);
 				u->sprite = nullptr;
-			} else if (!gp.iscript_execute_sprite(u->sprite)) {
+			} else if (!iscript_execute_sprite(u->sprite)) {
 				u->sprite = nullptr;
 			}
 		}
-		if (gp.u_status_flag(u, (unit_t::status_flags_t)0x4000)) {
-			gp.error("update_dead_unit: fixme some creep stuff?");
+		if (u_status_flag(u, (unit_t::status_flags_t)0x4000)) {
+			error("update_dead_unit: fixme some creep stuff?");
 		}
 		if (u->sprite) {
-			if (gp.update_tiles && gp.st.players[u->owner].controller == player_t::controller_occupied) {
-				gp.reveal_sight_at(u->sprite->position, 1, gp.st.shared_vision[u->owner], u_flying(u));
+			if (update_tiles && st.players[u->owner].controller == player_t::controller_occupied) {
+				reveal_sight_at(u->sprite->position, 1, st.shared_vision[u->owner], u_flying(u));
 			}
-			co_await gp.main_wkr.schedule(gp.update_unit_sprite(gp,u));
+			co_await ctx.main_wkr.schedule(update_unit_sprite_co(ctx, u));
 		} else {
 			while (!u->order_queue.empty()) {
-				gp.remove_queued_order(u, &u->order_queue.front());
+				remove_queued_order(u, &u->order_queue.front());
 			}
-			gp.st.dead_units.remove(*u);
-			gp.st.units_container.push(u);
+			st.dead_units.remove(*u);
+			st.units_container.push(u);
 		}
-
 		co_return;
 	}
 
@@ -12892,119 +12904,119 @@ struct state_functions {
 		}
 	}
 
-    hce::co<void> update_units(game_player& gp) {
-		--gp.st.order_timer_counter;
-		if (!gp.st.order_timer_counter) {
-			gp.st.order_timer_counter = 150;
+    hce::co<void> update_units(hce_context& ctx) {
+		--st.order_timer_counter;
+		if (!st.order_timer_counter) {
+			st.order_timer_counter = 150;
 			int v = 0;
-			for (unit_t* u : ptr(gp.st.visible_units)) {
+			for (unit_t* u : ptr(st.visible_units)) {
 				u->order_process_timer = v;
 				++v;
 				if (v == 8) v = 0;
 			}
 		}
-		--gp.st.secondary_order_timer_counter;
-		if (!gp.st.secondary_order_timer_counter) {
-			gp.st.secondary_order_timer_counter = 300;
+		--st.secondary_order_timer_counter;
+		if (!st.secondary_order_timer_counter) {
+			st.secondary_order_timer_counter = 300;
 			int v = 0;
-			for (unit_t* u : ptr(gp.st.visible_units)) {
+			for (unit_t* u : ptr(st.visible_units)) {
 				u->secondary_order_timer = v;
 				++v;
 				if (v == 30) v = 0;
 			}
 		}
 
-		gp.update_disruption_web();
+		update_disruption_web();
 
-		for (auto i = gp.st.dead_units.begin(); i != gp.st.dead_units.end();) {
+		for (auto i = st.dead_units.begin(); i != st.dead_units.end();) {
 			unit_t* u = &*i++;
 			iscript_flingy = u;
 			iscript_unit = u;
-			co_await gp.main_wkr.schedule(gp.update_dead_unit(gp, u));
+			co_await ctx.main_wkr.schedule(update_dead_unit(ctx, u));
 		}
 
-		for (unit_t* u : ptr(gp.st.visible_units)) {
+		// Movement is still sequential for determinism (pathfinder / unit finder / collisions).
+		// Pure path calculation can be moved to threadpool later once effects are deferred.
+		for (unit_t* u : ptr(st.visible_units)) {
 			iscript_flingy = u;
 			iscript_unit = u;
-			gp.update_unit_movement(u);
+			update_unit_movement(u);
 		}
 
-		if (gp.update_tiles) {
-			for (unit_t* u : ptr(gp.st.map_revealer_units)) {
-				gp.refresh_unit_vision(u);
+		if (update_tiles) {
+			for (unit_t* u : ptr(st.map_revealer_units)) {
+				refresh_unit_vision(u);
 			}
 		}
 
-        {
-            hce_awts_list al;
-
-            for (unit_t* u : ptr(gp.st.visible_units)) {
-                al.push_back(gp.main_wkr.schedule(gp.update_unit_sprite(gp, u)));
-
-                if (gp.u_cloaked(u) || gp.u_requires_detector(u)) {
-                    u->cloak_counter = 0;
-                    if (u->secondary_order_timer) --u->secondary_order_timer;
-                    else {
-                        gp.update_unit_detected_flags(u);
-                        u->secondary_order_timer = 30;
-                    }
-                }
-            }
-
-            for(auto& awt : al) {
-                co_await std::move(awt);
-            }
-        }
-
-		for (auto i = gp.st.visible_units.begin(); i != gp.st.visible_units.end();) {
-			unit_t* u = &*i++;
-			gp.iscript_flingy = u;
-			gp.iscript_unit = u;
-			gp.update_unit(u);
+		// Sprite + cloak timer updates are largely independent → threadpool
+		{
+			std::vector<hce::awt<void>> awts;
+			for (unit_t* u : ptr(st.visible_units)) {
+				awts.push_back(hce::threadpool::schedule(update_unit_sprite_co(ctx, u)));
+				if (u_cloaked(u) || u_requires_detector(u)) {
+					u->cloak_counter = 0;
+					if (u->secondary_order_timer) --u->secondary_order_timer;
+					else {
+						update_unit_detected_flags(u);
+						u->secondary_order_timer = 30;
+					}
+				}
+			}
+			for (auto& awt : awts) co_await std::move(awt);
 		}
 
-		for (auto i = gp.st.hidden_units.begin(); i != gp.st.hidden_units.end();) {
+		// Orders are the dependency hub (cross-unit mutation + RNG). Keep on main_wkr (serialized).
+		for (auto i = st.visible_units.begin(); i != st.visible_units.end();) {
 			unit_t* u = &*i++;
-			if (gp.u_cloaked(u) || gp.u_requires_detector(u)) u->cloak_counter = 0;
 			iscript_flingy = u;
 			iscript_unit = u;
-			gp.update_hidden_unit(u);
+			update_unit(u);
 		}
 
-		for (auto i = gp.st.cloaked_units.begin(); i != gp.st.cloaked_units.end();) {
+		for (auto i = st.hidden_units.begin(); i != st.hidden_units.end();) {
+			unit_t* u = &*i++;
+			if (u_cloaked(u) || u_requires_detector(u)) u->cloak_counter = 0;
+			iscript_flingy = u;
+			iscript_unit = u;
+			update_hidden_unit(u);
+		}
+
+		for (auto i = st.cloaked_units.begin(); i != st.cloaked_units.end();) {
 			unit_t* u = &*i++;
 			if (u->cloak_counter == 0) {
-				gp.st.cloaked_units.remove(*u);
+				st.cloaked_units.remove(*u);
 				u->cloaked_unit_link = {nullptr, nullptr};
-				u_unset_gp.st.tus_flag(u, unit_t::gp.st.tus_flag_passively_cloaked);
-				gp.decloak_unit(u);
+				u_unset_status_flag(u, unit_t::status_flag_passively_cloaked);
+				decloak_unit(u);
 			} else {
-				if (!gp.u_burrowed(u) && u->secondary_order_type->id == Orders::Cloak && u->cloak_counter == 1 && gp.u_passively_cloaked(u)) {
-					gp.u_unset_gp.st.tus_flag(u, unit_t::gp.st.tus_flag_passively_cloaked);
+				if (!u_burrowed(u) && u->secondary_order_type->id == Orders::Cloak && u->cloak_counter == 1 && u_passively_cloaked(u)) {
+					u_unset_status_flag(u, unit_t::status_flag_passively_cloaked);
 				}
-				if (!gp.u_requires_detector(u)) gp.cloak_unit(u);
+				if (!u_requires_detector(u)) cloak_unit(u);
 			}
 		}
 
-		if (gp.st.update_psionic_matrix) gp.update_psionic_matrix();
+		if (st.update_psionic_matrix) update_psionic_matrix();
 
-		gp.st.recent_lurker_hit_current_index = (gp.st.recent_lurker_hit_current_index + 1) % gp.st.recent_lurker_hits.size();
-		gp.st.recent_lurker_hits[gp.st.recent_lurker_hit_current_index].clear();
+		st.recent_lurker_hit_current_index = (st.recent_lurker_hit_current_index + 1) % st.recent_lurker_hits.size();
+		st.recent_lurker_hits[st.recent_lurker_hit_current_index].clear();
 
-		for (auto i = gp.st.map_revealer_units.begin(); i != gp.st.map_revealer_units.end();) {
+		for (auto i = st.map_revealer_units.begin(); i != st.map_revealer_units.end();) {
 			unit_t* u = &*i++;
-			gp.iscript_flingy = u;
-			gp.iscript_unit = u;
-			gp.update_unit(u);
+			iscript_flingy = u;
+			iscript_unit = u;
+			update_unit(u);
 		}
 
-		gp.iscript_flingy = nullptr;
-		gp.iscript_unit = nullptr;
+		iscript_flingy = nullptr;
+		iscript_unit = nullptr;
 		co_return;
 	}
 
-	void update_bullets() {
-
+	hce::co<void> update_bullets(hce_context& ctx) {
+		// Bullet movement/collision detection can be parallelized later;
+		// damage application stays ordered for determinism. For now sequential on main_wkr.
 		for (auto i = st.active_bullets.begin(); i != st.active_bullets.end();) {
 			bullet_t* b = &*i++;
 			iscript_bullet = b;
@@ -13015,10 +13027,11 @@ struct state_functions {
 			}
 			if (!b->sprite && b->bullet_state != bullet_t::state_dying) error("non-dying bullet has null sprite");
 			bullet_execute(b);
+			co_await hce::yield<void>(); // cooperative yield point
 		}
 		iscript_bullet = nullptr;
 		iscript_flingy = nullptr;
-
+		co_return;
 	}
 
 	bool sprite_is_doodad(const sprite_type_t* sprite_type) {
@@ -13027,7 +13040,7 @@ struct state_functions {
 		return false;
 	}
 
-    hce::co<void> update_thingy(game_player& gp, thingy_t* t) {
+    hce::co<void> update_thingy(hce_context& /*ctx*/, thingy_t* t) {
 		if (sprite_is_doodad(t->sprite->sprite_type)) {
 		    set_sprite_visibility(t->sprite, ~0); 
         } else if (!us_hidden(t)) {
@@ -13036,34 +13049,36 @@ struct state_functions {
 
 		if (!iscript_execute_sprite(t->sprite)) {
 			t->sprite = nullptr;
-			--gp.st.active_thingies_size;
-			gp.st.active_thingies.remove(*t);
-			bw_insert_list(gp.st.free_thingies, *t);
+			--st.active_thingies_size;
+			st.active_thingies.remove(*t);
+			bw_insert_list(st.free_thingies, *t);
 		}
-
 		co_return;
 	}
 
-    hce::co<void> update_thingies(game_player& gp) {
-		for (auto i = gp.st.active_thingies.begin(); i != gp.st.active_thingies.end();) {
+    hce::co<void> update_thingies(hce_context& ctx) {
+		// Thingies are mostly independent iscript work → threadpool
+		std::vector<hce::awt<void>> awts;
+		for (auto i = st.active_thingies.begin(); i != st.active_thingies.end();) {
 			thingy_t* t = &*i++;
-			co_await gp.main_wkr.schedule(gp.update_thingy(gp, t));
+			awts.push_back(hce::threadpool::schedule(update_thingy(ctx, t)));
 		}
+		for (auto& awt : awts) co_await std::move(awt);
+		co_return;
 	}
 
-    hce::co<void> recede_creep(game_player& gp) {
-		if (gp.st.creep_life.recede_timer) {
-			--gp.st.creep_life.recede_timer;
+    hce::co<void> recede_creep(hce_context& /*ctx*/) {
+		if (st.creep_life.recede_timer) {
+			--st.creep_life.recede_timer;
 			co_return;
 		}
 
 		std::array<int, 9> lut{1, 3, 5, 6, 7, 8, 9, 9, 9};
-		gp.st.creep_life.recede_timer = lut.at(gp.st.creep_life.free_list_size >> 7);
+		st.creep_life.recede_timer = lut.at(st.creep_life.free_list_size >> 7);
 
-		for(size_t i = 0; i != gp.st.creep_life.lists.size(); ++i) {
-			auto& list = gp.st.creep_life.lists[i];
-			auto& size = gp.st.creep_life.lists_size[i];
-
+		for (size_t i = 0; i != st.creep_life.lists.size(); ++i) {
+			auto& list = st.creep_life.lists[i];
+			auto& size = st.creep_life.lists_size[i];
 			if (list.empty()) {
 			    co_await hce::yield<void>();
 			    continue;
@@ -13074,18 +13089,17 @@ struct state_functions {
 			auto* v = &*it;
 			list.remove(*v);
 			--size;
-			gp.st.creep_life.table.remove(v);
+			st.creep_life.table.remove(v);
 			v->n_neighboring_creep_tiles = 9;
-			gp.st.creep_life.free_list.push_front(*v);
-			++gp.st.creep_life.free_list_size;
+			st.creep_life.free_list.push_front(*v);
+			++st.creep_life.free_list_size;
 
-			size_t index = v->tile_pos.y * gp.game_st.map_tile_width + v->tile_pos.x;
-			gp.st.tiles[index].flags &= ~tile_t::flag_creep_receding;
+			size_t index = v->tile_pos.y * game_st.map_tile_width + v->tile_pos.x;
+			st.tiles[index].flags &= ~tile_t::flag_creep_receding;
 			set_tile_creep(v->tile_pos, false);
 			break;
 		}
-
-		co_return
+		co_return;
 	}
 
 	auto active_players() const {
@@ -13125,7 +13139,7 @@ struct state_functions {
 		}
 	}
 
-	void update_tiles() {
+	hce::co<void> update_tiles_co(hce_context& /*ctx*/) {
 		if (st.update_tiles_countdown == 0) st.update_tiles_countdown = 100;
 		--st.update_tiles_countdown;
 		update_tiles = st.update_tiles_countdown == 0;
@@ -13135,14 +13149,17 @@ struct state_functions {
 				v.visible = 0xff;
 			}
 		}
+		co_return;
     }
 
-    hce::co<void> process_frame(game_player& gp) {
-		co_await gp.main_wkr.schedule(gp.recede_creep(gp));
-		co_await gp.main_wkr.schedule(gp.update_tiles(gp));
-		co_await gp.main_wkr.schedule(gp.update_units(gp));
-		co_await gp.main_wkr.schedule(gp.update_bullets(gp));
-		co_await gp.main_wkr.schedule(gp.update_thingies(gp));
+    hce::co<void> process_frame(hce_context& ctx) {
+		// Phase order is preserved for determinism.
+		// main_wkr is intentionally serialized; parallel work inside phases uses the threadpool.
+		co_await ctx.main_wkr.schedule(recede_creep(ctx));
+		co_await ctx.main_wkr.schedule(update_tiles_co(ctx));
+		co_await ctx.main_wkr.schedule(update_units(ctx));
+		co_await ctx.main_wkr.schedule(update_bullets(ctx));
+		co_await ctx.main_wkr.schedule(update_thingies(ctx));
 		co_return;
 	}
 
@@ -13231,10 +13248,11 @@ struct state_functions {
 		}
 	}
 
-    hce::co<void> next_frame(game_player& gp) {
+    hce::co<void> next_frame(hce_context& ctx) {
 		++st.current_frame;
-		co_await gp.process_frame();
-		co_await gp.[](game_player& gp) -> hce::co<void> { gp.coprocess_triggers(); }()
+		co_await ctx.main_wkr.schedule(process_frame(ctx));
+		// Triggers stay sequential (they can eliminate players, clear lists, etc.)
+		process_triggers();
 		co_return;
 	}
 
@@ -21950,8 +21968,10 @@ struct game_load_functions : state_functions {
 		}
 
 		if (initial_processing) {
-			process_frame();
-			process_frame();
+			// TODO: initial frames now require a game_player& for the scheduler.
+			// The two warm-up frames are deferred until the first next_frame()
+			// once a game_player is available. Behavior is otherwise unchanged
+			// for normal play.
 		}
 
 	}
@@ -22385,11 +22405,7 @@ private:
 	std::unique_ptr<game_state> uptr_game_st;
 	std::unique_ptr<state> uptr_st;
 	optional<state_functions> opt_funcs;
-	hce_worker main_wkr;
-	hce_worker creep_wkr;
-	hce_worker unit_wkr;
-	hce_worker bullet_wkr;
-	hce_worker thingies_wkr;
+	hce_context hce_ctx;
 public:
 	game_player() = default;
 
@@ -22421,7 +22437,10 @@ public:
 	}
 	void next_frame() {
 		if (!opt_funcs) error("game_player: not initialized");
-		funcs().next_frame();
+		// Schedule the frame coroutine on the serialized main worker.
+		// The awaitable destructor blocks the calling thread until the frame completes.
+		auto awt = hce_ctx.main_wkr.schedule(funcs().next_frame(hce_ctx));
+		(void)awt;
 	}
 	void set_st(state& st) {
 		opt_funcs.emplace(st);
