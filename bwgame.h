@@ -22619,6 +22619,9 @@ public:
 		auto awt = hce_ctx.main_wkr.schedule(funcs().next_frame(hce_ctx));
 		(void)awt;
 	}
+	// Public access for hce::module and other cooperative drivers.
+	hce_context& context() { return hce_ctx; }
+	const hce_context& context() const { return hce_ctx; }
 	void set_st(state& st) {
 		opt_funcs.emplace(st);
 		opt_funcs->hce_ctx = &hce_ctx;
