@@ -370,8 +370,11 @@ struct state_functions {
 	const game_state& game_st = *st.game;
 
 	explicit state_functions(state& st) : st(st) {}
-	state_functions(state_functions&& n) : st(n.st) {}
-	state_functions(const state_functions& n) : st(n.st) {}
+	state_functions(state_functions&& n) : st(n.st), hce_ctx(n.hce_ctx) {}
+	state_functions(const state_functions& n) : st(n.st), hce_ctx(n.hce_ctx) {}
+
+	// Set by game_player so non-coroutine callers (replay/sync) can drive frames.
+	hce_context* hce_ctx = nullptr;
 
 	bool update_tiles = false;
 	flingy_t* iscript_flingy = nullptr;
@@ -12944,6 +12947,8 @@ struct state_functions {
 			update_unit_movement(u);
 		}
 
+        co_await hce::yield<void>(); 
+
 		if (update_tiles) {
 			for (unit_t* u : ptr(st.map_revealer_units)) {
 				refresh_unit_vision(u);
@@ -12975,6 +12980,8 @@ struct state_functions {
 			update_unit(u);
 		}
 
+        co_await hce::yield<void>(); 
+
 		for (auto i = st.hidden_units.begin(); i != st.hidden_units.end();) {
 			unit_t* u = &*i++;
 			if (u_cloaked(u) || u_requires_detector(u)) u->cloak_counter = 0;
@@ -12982,6 +12989,8 @@ struct state_functions {
 			iscript_unit = u;
 			update_hidden_unit(u);
 		}
+
+        co_await hce::yield<void>(); 
 
 		for (auto i = st.cloaked_units.begin(); i != st.cloaked_units.end();) {
 			unit_t* u = &*i++;
@@ -12998,10 +13007,14 @@ struct state_functions {
 			}
 		}
 
+        co_await hce::yield<void>(); 
+
 		if (st.update_psionic_matrix) update_psionic_matrix();
 
 		st.recent_lurker_hit_current_index = (st.recent_lurker_hit_current_index + 1) % st.recent_lurker_hits.size();
 		st.recent_lurker_hits[st.recent_lurker_hit_current_index].clear();
+
+        co_await hce::yield<void>(); 
 
 		for (auto i = st.map_revealer_units.begin(); i != st.map_revealer_units.end();) {
 			unit_t* u = &*i++;
@@ -13155,7 +13168,8 @@ struct state_functions {
 
     hce::co<void> process_frame(hce_context& ctx) {
 		// Phase order is preserved for determinism.
-		// main_wkr is intentionally serialized; parallel work inside phases uses the threadpool.
+		// main_wkr is intentionally serialized; parallel work inside phases 
+		// uses the threadpool.
 		co_await ctx.main_wkr.schedule(recede_creep(ctx));
 		co_await ctx.main_wkr.schedule(update_tiles_co(ctx));
 		co_await ctx.main_wkr.schedule(update_units(ctx));
@@ -13255,6 +13269,14 @@ struct state_functions {
 		// Triggers stay sequential (they can eliminate players, clear lists, etc.)
 		process_triggers();
 		co_return;
+	}
+
+	// Non-coroutine entry used by replay_functions / sync_functions / BWAPI.
+	// Requires hce_ctx to have been set (game_player does this).
+	void next_frame() {
+		if (!hce_ctx) error("next_frame: hce_ctx not set");
+		auto awt = hce_ctx->main_wkr.schedule(next_frame(*hce_ctx));
+		(void)awt; // destructor blocks until the frame completes
 	}
 
 	int lcg_rand(int source) {
@@ -22445,6 +22467,7 @@ public:
 	}
 	void set_st(state& st) {
 		opt_funcs.emplace(st);
+		opt_funcs->hce_ctx = &hce_ctx;
 	}
 	state_functions& funcs() {
 		return *opt_funcs;

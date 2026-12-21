@@ -551,7 +551,7 @@ struct ui_util_functions: replay_functions {
 };
 
 struct ui_functions: ui_util_functions {
-    hce_worker ui_wkr;
+    // ui_wkr removed; engine scheduling lives on game_player::hce_ctx
 	image_data img;
 	tileset_image_data tileset_img;
 	native_window::window wnd;
