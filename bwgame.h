@@ -12944,8 +12944,68 @@ struct state_functions {
 			for (auto& awt : awts) co_await std::move(awt);
 		}
 
-		// Movement is still sequential for determinism (pathfinder / unit finder / collisions).
-		// Pure path calculation can be moved to threadpool later once effects are deferred.
+		// --- Pathfinder compute phase (parallel) ---
+		// The search itself (pathfinder_find*) is const and operates on a local
+		// pathfinder object, so it is safe to run on the threadpool.
+		// Applying the path (unit-finder, position, collision) stays sequential below.
+		{
+			struct pending_path {
+				unit_t* u;
+				pathfinder pf;
+			};
+			std::vector<pending_path> pending;
+
+			for (unit_t* u : ptr(st.visible_units)) {
+				// Only ground units that are trying to move and lack a usable path.
+				if (!u_ground_unit(u)) continue;
+				if (unit_is_at_move_target(u)) continue;
+				if (u->path && u->path->current_short_path_index < u->path->short_path.size()) continue;
+				if (u_movement_flag(u, 4)) continue; // already at target / halted
+
+				pending_path pp;
+				pp.u = u;
+				pp.pf.u = u;
+				pp.pf.source = u->sprite->position;
+				pp.pf.destination = u->move_target.pos;
+				pp.pf.consider_collision_with_unit = st.consider_collision_with_unit_bug;
+				pending.push_back(std::move(pp));
+			}
+
+			std::vector<hce::awt<void>> awts;
+			awts.reserve(pending.size());
+			for (auto& pp : pending) {
+				awts.push_back(hce::threadpool::schedule([this, &pp]() -> hce::co<void> {
+					pathfinder_find(pp.pf);
+					co_return;
+				}()));
+			}
+			for (auto& awt : awts) co_await std::move(awt);
+
+			// Install precomputed paths so the sequential movement phase can use them.
+			for (auto& pp : pending) {
+				if (pp.pf.long_path.empty() || pp.pf.short_path.empty()) continue;
+				unit_t* u = pp.u;
+				// Re-check the unit still needs a path.
+				if (u->path && u->path->current_short_path_index < u->path->short_path.size()) continue;
+
+				path_t* path = new_path();
+				if (!path) continue;
+				path->delay = 0;
+				path->creation_frame = st.current_frame;
+				path->state_flags = 0;
+				path->long_path = std::move(pp.pf.long_path);
+				path->full_long_path_size = pp.pf.full_long_path_size;
+				path->current_long_path_index = std::min(pp.pf.current_long_path_index, path->long_path.size());
+				path->short_path = std::move(pp.pf.short_path);
+				path->current_short_path_index = 0;
+				path->source = u->sprite->position;
+				path->destination = pp.pf.destination;
+				path->next = path->short_path.at(0);
+				u->path = path;
+			}
+		}
+
+		// Movement apply remains sequential (unit finder, collisions, vision).
 		for (unit_t* u : ptr(st.visible_units)) {
 			iscript_flingy = u;
 			iscript_unit = u;
