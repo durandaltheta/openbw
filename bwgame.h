@@ -969,10 +969,14 @@ struct state_functions {
 	}
 
 	bool unit_is_mineral_field(unit_type_autocast ut) const {
-		if (ut->id == UnitTypes::Resource_Mineral_Field) return true;
-		if (ut->id == UnitTypes::Resource_Mineral_Field_Type_2) return true;
-		if (ut->id == UnitTypes::Resource_Mineral_Field_Type_3) return true;
-		return false;
+		switch (ut->id) {
+		case UnitTypes::Resource_Mineral_Field:
+		case UnitTypes::Resource_Mineral_Field_Type_2:
+		case UnitTypes::Resource_Mineral_Field_Type_3:
+			return true;
+		default:
+			return false;
+		}
 	}
 
 	void set_unit_resources(unit_t* u, int resources) {
@@ -13665,31 +13669,34 @@ struct state_functions {
 	}
 
 	bool is_spell(const weapon_type_t* weapon_type) {
-		auto id = weapon_type->id;
-		if (id == WeaponTypes::Spider_Mines) return true;
-		if (id == WeaponTypes::Lockdown) return true;
-		if (id == WeaponTypes::EMP_Shockwave) return true;
-		if (id == WeaponTypes::Irradiate) return true;
-		if (id == WeaponTypes::unk_50) return true;
-		if (id == WeaponTypes::unk_51) return true;
-		if (id == WeaponTypes::Suicide_Infested_Terran) return true;
-		if (id == WeaponTypes::Parasite) return true;
-		if (id == WeaponTypes::Spawn_Broodlings) return true;
-		if (id == WeaponTypes::Ensnare) return true;
-		if (id == WeaponTypes::Dark_Swarm) return true;
-		if (id == WeaponTypes::Plague) return true;
-		if (id == WeaponTypes::Consume) return true;
-		if (id == WeaponTypes::unk_68) return true;
-		if (id == WeaponTypes::Psi_Assault) return true;
-		if (id == WeaponTypes::Scarab) return true;
-		if (id == WeaponTypes::Stasis_Field) return true;
-		if (id == WeaponTypes::Psionic_Storm) return true;
-		if (id == WeaponTypes::Restoration) return true;
-		if (id == WeaponTypes::Mind_Control) return true;
-		if (id == WeaponTypes::Feedback) return true;
-		if (id == WeaponTypes::Optical_Flare) return true;
-		if (id == WeaponTypes::Maelstrom) return true;
-		return false;
+		switch (weapon_type->id) {
+		case WeaponTypes::Spider_Mines:
+		case WeaponTypes::Lockdown:
+		case WeaponTypes::EMP_Shockwave:
+		case WeaponTypes::Irradiate:
+		case WeaponTypes::unk_50:
+		case WeaponTypes::unk_51:
+		case WeaponTypes::Suicide_Infested_Terran:
+		case WeaponTypes::Parasite:
+		case WeaponTypes::Spawn_Broodlings:
+		case WeaponTypes::Ensnare:
+		case WeaponTypes::Dark_Swarm:
+		case WeaponTypes::Plague:
+		case WeaponTypes::Consume:
+		case WeaponTypes::unk_68:
+		case WeaponTypes::Psi_Assault:
+		case WeaponTypes::Scarab:
+		case WeaponTypes::Stasis_Field:
+		case WeaponTypes::Psionic_Storm:
+		case WeaponTypes::Restoration:
+		case WeaponTypes::Mind_Control:
+		case WeaponTypes::Feedback:
+		case WeaponTypes::Optical_Flare:
+		case WeaponTypes::Maelstrom:
+			return true;
+		default:
+			return false;
+		}
 	}
 
 	fp8 weapon_damage_amount(const weapon_type_t* w, int owner) const {
