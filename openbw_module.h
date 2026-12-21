@@ -6,25 +6,29 @@
 #include <hce/channel.hpp>
 #include <string>
 #include <functional>
+#include <variant>
 
 namespace bwgame {
 
-// Host-supplied context for hce::module::import() / openbw_module::start().
-// Strings are not owned by the module.
-struct openbw_module_context {
-	const char* data_path = nullptr;     // path to arr/ data files
-	const char* map_path = nullptr;      // .scm / .scx to load (optional)
-	int frames = 0;                      // frames to simulate (0 = load only)
-	bool initial_processing = true;
+struct cmd_next_frame {};
+struct cmd_load_map { std::string path; bool initial_processing = true; };
+struct cmd_stop {};
+using command = std::variant<cmd_next_frame, cmd_load_map, cmd_stop>;
 
-	// Optional per-frame hook. Called on the main worker after each frame.
-	// Return false to stop early.
-	std::function<bool(game_player&)> on_frame;
+struct evt_frame_done { int frame = 0; };
+struct evt_map_loaded {};
+struct evt_error { std::string message; };
+struct evt_stopped {};
+using event = std::variant<evt_frame_done, evt_map_loaded, evt_error, evt_stopped>;
+
+struct openbw_module_context {
+	const char* data_path = nullptr;
+	const char* map_path = nullptr;
+	bool initial_processing = true;
+	hce::chan<command> cmd;
+	hce::chan<event> evt;
 };
 
-// OpenBW simulation packaged as an hce::module.
-// Owns the game_player (and therefore the hce_context / main_wkr).
-// start() initializes, loads the map, and drives the cooperative frame loop.
 struct openbw_module : hce::module {
 	openbw_module() = default;
 	virtual ~openbw_module() = default;
@@ -35,19 +39,33 @@ struct openbw_module : hce::module {
 	hce::co<int> start(void* context) override {
 		if (!context) co_return 1;
 		auto* ctx = static_cast<openbw_module_context*>(context);
-		if (!ctx->data_path) co_return 2;
+		if (!ctx->data_path || !ctx->cmd || !ctx->evt) co_return 2;
 
 		player_.init(ctx->data_path);
 		if (ctx->map_path) {
 			player_.load_map_file(ctx->map_path, ctx->initial_processing);
+			co_await ctx->evt.send(evt_map_loaded{});
 		}
 
 		auto& hce = player_.context();
-		for (int i = 0; i < ctx->frames; ++i) {
-			// Schedule the full frame (pathfinder / bullet compute phases run
-			// on the threadpool inside next_frame; apply stays on main_wkr).
-			co_await hce.main_wkr.schedule(player_.funcs().next_frame(hce));
-			if (ctx->on_frame && !ctx->on_frame(player_)) break;
+		while (true) {
+			command c;
+			co_await ctx->cmd.recv(c);
+			if (std::holds_alternative<cmd_stop>(c)) {
+				co_await ctx->evt.send(evt_stopped{});
+				break;
+			}
+			if (std::holds_alternative<cmd_load_map>(c)) {
+				auto& lm = std::get<cmd_load_map>(c);
+				player_.load_map_file(lm.path, lm.initial_processing);
+				co_await ctx->evt.send(evt_map_loaded{});
+				continue;
+			}
+			if (std::holds_alternative<cmd_next_frame>(c)) {
+				co_await hce.main_wkr.schedule(player_.funcs().next_frame(hce));
+				co_await ctx->evt.send(evt_frame_done{ player_.st().current_frame });
+				continue;
+			}
 		}
 		co_return 0;
 	}
