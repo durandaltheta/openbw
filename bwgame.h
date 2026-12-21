@@ -19,6 +19,7 @@
 #include <hce/threadpool.hpp>
 #include <hce/blocking.hpp>
 #include <vector>
+#include <unordered_map>
 
 namespace bwgame {
 
@@ -13101,7 +13102,6 @@ struct state_functions {
 
 	hce::co<void> update_bullets(hce_context& ctx) {
 		// Sprite visibility + iscript are per-bullet and independent → threadpool.
-		// bullet_execute (movement + damage) stays sequential for determinism.
 		{
 			std::vector<hce::awt<void>> awts;
 			for (auto i = st.active_bullets.begin(); i != st.active_bullets.end();) {
@@ -13119,12 +13119,75 @@ struct state_functions {
 			for (auto& awt : awts) co_await std::move(awt);
 		}
 
+		// --- Bullet movement compute phase (parallel, pure) ---
+		// Only state_move bullets get a precomputed next position. The math is
+		// local; no sprite lists, unit HP, or RNG are touched here.
+		// Apply + hit/kill stays sequential below for determinism.
+		struct precomputed_move {
+			bullet_t* b;
+			xy position;
+			xy_fp8 exact_position;
+			bool reached = false;
+		};
+		std::vector<precomputed_move> moves;
+		{
+			std::vector<hce::awt<void>> awts;
+			for (auto i = st.active_bullets.begin(); i != st.active_bullets.end();) {
+				bullet_t* b = &*i++;
+				if (b->bullet_state != bullet_t::state_move) continue;
+				if (!b->sprite) continue;
+				moves.push_back({b, {}, {}, false});
+			}
+			awts.reserve(moves.size());
+			for (auto& m : moves) {
+				awts.push_back(hce::threadpool::schedule([this, &m]() -> hce::co<void> {
+					bullet_t* b = m.b;
+					// Pure position step (mirrors set_movement_values without side effects).
+					if (!u_movement_flag(b, 2) || b->current_speed == 0_fp8) {
+						m.position = b->position;
+						m.exact_position = b->exact_position;
+					} else {
+						fp8 remaining_d = xy_length(to_xy_fp8(b->next_movement_waypoint) - b->exact_position);
+						if (b->current_speed >= remaining_d) {
+							m.position = b->next_movement_waypoint;
+							m.exact_position = to_xy_fp8(m.position);
+							m.reached = true;
+						} else {
+							m.exact_position = b->exact_position + b->velocity;
+							m.position = to_xy(m.exact_position);
+						}
+					}
+					co_return;
+				}()));
+			}
+			for (auto& awt : awts) co_await std::move(awt);
+		}
+
+		// Sequential apply: use precomputed positions for state_move, full execute otherwise.
+		std::unordered_map<bullet_t*, precomputed_move*> move_map;
+		for (auto& m : moves) move_map[m.b] = &m;
+
 		for (auto i = st.active_bullets.begin(); i != st.active_bullets.end();) {
 			bullet_t* b = &*i++;
 			iscript_bullet = b;
 			iscript_flingy = b;
 			if (!b->sprite && b->bullet_state != bullet_t::state_dying) error("non-dying bullet has null sprite");
-			bullet_execute(b);
+
+			auto it = move_map.find(b);
+			if (it != move_map.end() && b->bullet_state == bullet_t::state_move) {
+				auto* m = it->second;
+				// Apply precomputed position, then do the kill/time check that bullet_state_move would do.
+				if (b->position != m->position) {
+					b->position = m->position;
+					b->exact_position = m->exact_position;
+					if (b->sprite) move_sprite(b->sprite, b->position);
+				}
+				if (b->remaining_time-- == 0 || m->reached || b->position == b->move_target.pos) {
+					bullet_kill(b);
+				}
+			} else {
+				bullet_execute(b);
+			}
 			co_await hce::yield<void>();
 		}
 		iscript_bullet = nullptr;
