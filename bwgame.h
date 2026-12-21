@@ -14,7 +14,21 @@
 #include <cmath>
 #include <functional>
 
+#include <hce/core.hpp>
+#include <hce/channel/unbuffered.hpp>
+
 namespace bwgame {
+
+using hce_awts_list = hce::list<hce::awt<void>>;
+
+struct hce_worker {
+    hce::awt<void> schedule(hce::co<void> c) {
+        return sch.schedule(c);
+    }
+
+    std::unique_ptr<hce::scheduler::lifecycle> lf = hce::scheduler::make();
+    hce::scheduler& sch = lf->get_scheduler();
+};
 
 static const std::array<unsigned int, 64> tan_table = {
 	7, 13, 19, 26, 32, 38, 45, 51, 58, 65, 71, 78, 85, 92,
@@ -12462,10 +12476,10 @@ struct state_functions {
 		return false;
 	}
 
-	void update_unit_sprite(unit_t* u) {
-		if (update_thingy_visibility(u, u->unit_type->placement_size)) {
-			if (u->subunit && !us_hidden(u->subunit)) {
-				set_sprite_visibility(u->subunit->sprite, u->sprite->visibility_flags);
+    hce::co<void> update_unit_sprite(game_player& gp, unit_t* u) {
+		if (gp.update_thingy_visibility(u, u->unit_type->placement_size)) {
+			if (u->subunit && !gp.us_hidden(u->subunit)) {
+				gp.set_sprite_visibility(u->subunit->sprite, u->sprite->visibility_flags);
 			}
 		}
 	}
@@ -12798,31 +12812,33 @@ struct state_functions {
 		}
 	}
 
-	void update_dead_unit(unit_t* u) {
+    hce::co<void> update_dead_unit(game_player& gp, unit_t* u) {
 
 		if (u->sprite) {
-			if (us_hidden(u)) {
-				destroy_sprite(u->sprite);
+			if (gp.us_hidden(u)) {
+				gp.destroy_sprite(u->sprite);
 				u->sprite = nullptr;
-			} else if (!iscript_execute_sprite(u->sprite)) {
+			} else if (!gp.iscript_execute_sprite(u->sprite)) {
 				u->sprite = nullptr;
 			}
 		}
-		if (u_status_flag(u, (unit_t::status_flags_t)0x4000)) {
-			error("update_dead_unit: fixme some creep stuff?");
+		if (gp.u_status_flag(u, (unit_t::status_flags_t)0x4000)) {
+			gp.error("update_dead_unit: fixme some creep stuff?");
 		}
 		if (u->sprite) {
-			if (update_tiles && st.players[u->owner].controller == player_t::controller_occupied) {
-				reveal_sight_at(u->sprite->position, 1, st.shared_vision[u->owner], u_flying(u));
+			if (gp.update_tiles && gp.st.players[u->owner].controller == player_t::controller_occupied) {
+				gp.reveal_sight_at(u->sprite->position, 1, gp.st.shared_vision[u->owner], u_flying(u));
 			}
-			update_unit_sprite(u);
+			co_await gp.main_wkr.schedule(gp.update_unit_sprite(gp,u));
 		} else {
 			while (!u->order_queue.empty()) {
-				remove_queued_order(u, &u->order_queue.front());
+				gp.remove_queued_order(u, &u->order_queue.front());
 			}
-			st.dead_units.remove(*u);
-			st.units_container.push(u);
+			gp.st.dead_units.remove(*u);
+			gp.st.units_container.push(u);
 		}
+
+		co_return;
 	}
 
 	void update_disruption_web() {
@@ -12876,105 +12892,115 @@ struct state_functions {
 		}
 	}
 
-	void update_units() {
-		--st.order_timer_counter;
-		if (!st.order_timer_counter) {
-			st.order_timer_counter = 150;
+    hce::co<void> update_units(game_player& gp) {
+		--gp.st.order_timer_counter;
+		if (!gp.st.order_timer_counter) {
+			gp.st.order_timer_counter = 150;
 			int v = 0;
-			for (unit_t* u : ptr(st.visible_units)) {
+			for (unit_t* u : ptr(gp.st.visible_units)) {
 				u->order_process_timer = v;
 				++v;
 				if (v == 8) v = 0;
 			}
 		}
-		--st.secondary_order_timer_counter;
-		if (!st.secondary_order_timer_counter) {
-			st.secondary_order_timer_counter = 300;
+		--gp.st.secondary_order_timer_counter;
+		if (!gp.st.secondary_order_timer_counter) {
+			gp.st.secondary_order_timer_counter = 300;
 			int v = 0;
-			for (unit_t* u : ptr(st.visible_units)) {
+			for (unit_t* u : ptr(gp.st.visible_units)) {
 				u->secondary_order_timer = v;
 				++v;
 				if (v == 30) v = 0;
 			}
 		}
 
-		update_disruption_web();
+		gp.update_disruption_web();
 
-		for (auto i = st.dead_units.begin(); i != st.dead_units.end();) {
+		for (auto i = gp.st.dead_units.begin(); i != gp.st.dead_units.end();) {
 			unit_t* u = &*i++;
 			iscript_flingy = u;
 			iscript_unit = u;
-			update_dead_unit(u);
+			co_await gp.main_wkr.schedule(gp.update_dead_unit(gp, u));
 		}
 
-		for (unit_t* u : ptr(st.visible_units)) {
+		for (unit_t* u : ptr(gp.st.visible_units)) {
 			iscript_flingy = u;
 			iscript_unit = u;
-			update_unit_movement(u);
+			gp.update_unit_movement(u);
 		}
 
-		if (update_tiles) {
-			for (unit_t* u : ptr(st.map_revealer_units)) {
-				refresh_unit_vision(u);
+		if (gp.update_tiles) {
+			for (unit_t* u : ptr(gp.st.map_revealer_units)) {
+				gp.refresh_unit_vision(u);
 			}
 		}
 
-		for (unit_t* u : ptr(st.visible_units)) {
-			update_unit_sprite(u);
-			if (u_cloaked(u) || u_requires_detector(u)) {
-				u->cloak_counter = 0;
-				if (u->secondary_order_timer) --u->secondary_order_timer;
-				else {
-					update_unit_detected_flags(u);
-					u->secondary_order_timer = 30;
-				}
-			}
+        {
+            hce_awts_list al;
+
+            for (unit_t* u : ptr(gp.st.visible_units)) {
+                al.push_back(gp.main_wkr.schedule(gp.update_unit_sprite(gp, u)));
+
+                if (gp.u_cloaked(u) || gp.u_requires_detector(u)) {
+                    u->cloak_counter = 0;
+                    if (u->secondary_order_timer) --u->secondary_order_timer;
+                    else {
+                        gp.update_unit_detected_flags(u);
+                        u->secondary_order_timer = 30;
+                    }
+                }
+            }
+
+            for(auto& awt : al) {
+                co_await std::move(awt);
+            }
+        }
+
+		for (auto i = gp.st.visible_units.begin(); i != gp.st.visible_units.end();) {
+			unit_t* u = &*i++;
+			gp.iscript_flingy = u;
+			gp.iscript_unit = u;
+			gp.update_unit(u);
 		}
 
-		for (auto i = st.visible_units.begin(); i != st.visible_units.end();) {
+		for (auto i = gp.st.hidden_units.begin(); i != gp.st.hidden_units.end();) {
 			unit_t* u = &*i++;
+			if (gp.u_cloaked(u) || gp.u_requires_detector(u)) u->cloak_counter = 0;
 			iscript_flingy = u;
 			iscript_unit = u;
-			update_unit(u);
+			gp.update_hidden_unit(u);
 		}
 
-		for (auto i = st.hidden_units.begin(); i != st.hidden_units.end();) {
-			unit_t* u = &*i++;
-			if (u_cloaked(u) || u_requires_detector(u)) u->cloak_counter = 0;
-			iscript_flingy = u;
-			iscript_unit = u;
-			update_hidden_unit(u);
-		}
-
-		for (auto i = st.cloaked_units.begin(); i != st.cloaked_units.end();) {
+		for (auto i = gp.st.cloaked_units.begin(); i != gp.st.cloaked_units.end();) {
 			unit_t* u = &*i++;
 			if (u->cloak_counter == 0) {
-				st.cloaked_units.remove(*u);
+				gp.st.cloaked_units.remove(*u);
 				u->cloaked_unit_link = {nullptr, nullptr};
-				u_unset_status_flag(u, unit_t::status_flag_passively_cloaked);
-				decloak_unit(u);
+				u_unset_gp.st.tus_flag(u, unit_t::gp.st.tus_flag_passively_cloaked);
+				gp.decloak_unit(u);
 			} else {
-				if (!u_burrowed(u) && u->secondary_order_type->id == Orders::Cloak && u->cloak_counter == 1 && u_passively_cloaked(u)) {
-					u_unset_status_flag(u, unit_t::status_flag_passively_cloaked);
+				if (!gp.u_burrowed(u) && u->secondary_order_type->id == Orders::Cloak && u->cloak_counter == 1 && gp.u_passively_cloaked(u)) {
+					gp.u_unset_gp.st.tus_flag(u, unit_t::gp.st.tus_flag_passively_cloaked);
 				}
-				if (!u_requires_detector(u)) cloak_unit(u);
+				if (!gp.u_requires_detector(u)) gp.cloak_unit(u);
 			}
 		}
 
-		if (st.update_psionic_matrix) update_psionic_matrix();
+		if (gp.st.update_psionic_matrix) gp.update_psionic_matrix();
 
-		st.recent_lurker_hit_current_index = (st.recent_lurker_hit_current_index + 1) % st.recent_lurker_hits.size();
-		st.recent_lurker_hits[st.recent_lurker_hit_current_index].clear();
+		gp.st.recent_lurker_hit_current_index = (gp.st.recent_lurker_hit_current_index + 1) % gp.st.recent_lurker_hits.size();
+		gp.st.recent_lurker_hits[gp.st.recent_lurker_hit_current_index].clear();
 
-		for (auto i = st.map_revealer_units.begin(); i != st.map_revealer_units.end();) {
+		for (auto i = gp.st.map_revealer_units.begin(); i != gp.st.map_revealer_units.end();) {
 			unit_t* u = &*i++;
-			iscript_flingy = u;
-			iscript_unit = u;
-			update_unit(u);
+			gp.iscript_flingy = u;
+			gp.iscript_unit = u;
+			gp.update_unit(u);
 		}
 
-		iscript_flingy = nullptr;
-		iscript_unit = nullptr;
+		gp.iscript_flingy = nullptr;
+		gp.iscript_unit = nullptr;
+		co_return;
 	}
 
 	void update_bullets() {
@@ -13001,51 +13027,65 @@ struct state_functions {
 		return false;
 	}
 
-	void update_thingy(thingy_t* t) {
-		if (sprite_is_doodad(t->sprite->sprite_type)) set_sprite_visibility(t->sprite, ~0);
-		else if (!us_hidden(t)) set_sprite_visibility(t->sprite, tile_visibility(t->sprite->position));
+    hce::co<void> update_thingy(game_player& gp, thingy_t* t) {
+		if (sprite_is_doodad(t->sprite->sprite_type)) {
+		    set_sprite_visibility(t->sprite, ~0); 
+        } else if (!us_hidden(t)) {
+		    set_sprite_visibility(t->sprite, tile_visibility(t->sprite->position));
+        }
+
 		if (!iscript_execute_sprite(t->sprite)) {
 			t->sprite = nullptr;
-			--st.active_thingies_size;
-			st.active_thingies.remove(*t);
-			bw_insert_list(st.free_thingies, *t);
+			--gp.st.active_thingies_size;
+			gp.st.active_thingies.remove(*t);
+			bw_insert_list(gp.st.free_thingies, *t);
 		}
+
+		co_return;
 	}
 
-	void update_thingies() {
-		for (auto i = st.active_thingies.begin(); i != st.active_thingies.end();) {
+    hce::co<void> update_thingies(game_player& gp) {
+		for (auto i = gp.st.active_thingies.begin(); i != gp.st.active_thingies.end();) {
 			thingy_t* t = &*i++;
-			update_thingy(t);
+			co_await gp.main_wkr.schedule(gp.update_thingy(gp, t));
 		}
 	}
 
-	void recede_creep() {
-		if (st.creep_life.recede_timer) {
-			--st.creep_life.recede_timer;
-			return;
+    hce::co<void> recede_creep(game_player& gp) {
+		if (gp.st.creep_life.recede_timer) {
+			--gp.st.creep_life.recede_timer;
+			co_return;
 		}
-		std::array<int, 9> lut{1, 3, 5, 6, 7, 8, 9, 9, 9};
-		st.creep_life.recede_timer = lut.at(st.creep_life.free_list_size >> 7);
 
-		for (size_t i = 0; i != st.creep_life.lists.size(); ++i) {
-			auto& list = st.creep_life.lists[i];
-			auto& size = st.creep_life.lists_size[i];
-			if (list.empty()) continue;
+		std::array<int, 9> lut{1, 3, 5, 6, 7, 8, 9, 9, 9};
+		gp.st.creep_life.recede_timer = lut.at(gp.st.creep_life.free_list_size >> 7);
+
+		for(size_t i = 0; i != gp.st.creep_life.lists.size(); ++i) {
+			auto& list = gp.st.creep_life.lists[i];
+			auto& size = gp.st.creep_life.lists_size[i];
+
+			if (list.empty()) {
+			    co_await hce::yield<void>();
+			    continue;
+            }
+
 			auto it = list.begin();
 			std::advance(it, lcg_rand(27, 0, (int)size - 1));
 			auto* v = &*it;
 			list.remove(*v);
 			--size;
-			st.creep_life.table.remove(v);
+			gp.st.creep_life.table.remove(v);
 			v->n_neighboring_creep_tiles = 9;
-			st.creep_life.free_list.push_front(*v);
-			++st.creep_life.free_list_size;
+			gp.st.creep_life.free_list.push_front(*v);
+			++gp.st.creep_life.free_list_size;
 
-			size_t index = v->tile_pos.y * game_st.map_tile_width + v->tile_pos.x;
-			st.tiles[index].flags &= ~tile_t::flag_creep_receding;
+			size_t index = v->tile_pos.y * gp.game_st.map_tile_width + v->tile_pos.x;
+			gp.st.tiles[index].flags &= ~tile_t::flag_creep_receding;
 			set_tile_creep(v->tile_pos, false);
 			break;
 		}
+
+		co_return
 	}
 
 	auto active_players() const {
@@ -13085,9 +13125,7 @@ struct state_functions {
 		}
 	}
 
-	void process_frame() {
-		recede_creep();
-
+	void update_tiles() {
 		if (st.update_tiles_countdown == 0) st.update_tiles_countdown = 100;
 		--st.update_tiles_countdown;
 		update_tiles = st.update_tiles_countdown == 0;
@@ -13097,10 +13135,15 @@ struct state_functions {
 				v.visible = 0xff;
 			}
 		}
+    }
 
-		update_units();
-		update_bullets();
-		update_thingies();
+    hce::co<void> process_frame(game_player& gp) {
+		co_await gp.main_wkr.schedule(gp.recede_creep(gp));
+		co_await gp.main_wkr.schedule(gp.update_tiles(gp));
+		co_await gp.main_wkr.schedule(gp.update_units(gp));
+		co_await gp.main_wkr.schedule(gp.update_bullets(gp));
+		co_await gp.main_wkr.schedule(gp.update_thingies(gp));
+		co_return;
 	}
 
 	void process_triggers() {
@@ -13188,10 +13231,11 @@ struct state_functions {
 		}
 	}
 
-	void next_frame() {
+    hce::co<void> next_frame(game_player& gp) {
 		++st.current_frame;
-		process_frame();
-		process_triggers();
+		co_await gp.process_frame();
+		co_await gp.[](game_player& gp) -> hce::co<void> { gp.coprocess_triggers(); }()
+		co_return;
 	}
 
 	int lcg_rand(int source) {
@@ -22341,6 +22385,11 @@ private:
 	std::unique_ptr<game_state> uptr_game_st;
 	std::unique_ptr<state> uptr_st;
 	optional<state_functions> opt_funcs;
+	hce_worker main_wkr;
+	hce_worker creep_wkr;
+	hce_worker unit_wkr;
+	hce_worker bullet_wkr;
+	hce_worker thingies_wkr;
 public:
 	game_player() = default;
 
