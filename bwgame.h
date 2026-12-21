@@ -13140,7 +13140,7 @@ struct state_functions {
 		}
 	}
 
-	hce::co<void> update_tiles(hce_context& /*ctx*/) {
+	hce::co<void> update_tiles_co(hce_context& /*ctx*/) {
 		if (st.update_tiles_countdown == 0) st.update_tiles_countdown = 100;
 		--st.update_tiles_countdown;
 		update_tiles = st.update_tiles_countdown == 0;
@@ -13157,7 +13157,7 @@ struct state_functions {
 		// Phase order is preserved for determinism.
 		// main_wkr is intentionally serialized; parallel work inside phases uses the threadpool.
 		co_await ctx.main_wkr.schedule(recede_creep(ctx));
-		co_await ctx.main_wkr.schedule(update_tiles(ctx));
+		co_await ctx.main_wkr.schedule(update_tiles_co(ctx));
 		co_await ctx.main_wkr.schedule(update_units(ctx));
 		co_await ctx.main_wkr.schedule(update_bullets(ctx));
 		co_await ctx.main_wkr.schedule(update_thingies(ctx));
