@@ -94,7 +94,7 @@ struct replay_functions: action_functions {
 	explicit replay_functions(state& st, action_state& action_st, replay_state& replay_st) : action_functions(st, action_st), replay_st(replay_st) {}
 	
 	void load_replay_file(a_string filename, bool initial_processing = true, std::vector<uint8_t>* get_map_data = nullptr) {
-		auto file_r = data_loading::file_reader<>(std::move(filename));
+		auto file_r = data_loading::file_reader<>(std::move(filename), __FILE__, __LINE__);
 		load_replay(data_loading::make_replay_file_reader(file_r), initial_processing, get_map_data);
 	}
 	void load_replay_data(const uint8_t* data, size_t data_size, bool initial_processing = true, std::vector<uint8_t>* get_map_data = nullptr) {
@@ -248,7 +248,7 @@ struct replay_player: game_player {
 	}
 	
 	void load_replay_file(a_string filename, bool initial_processing = true) {
-		auto file_r = data_loading::file_reader<>(std::move(filename));
+		auto file_r = data_loading::file_reader<>(std::move(filename), __FILE__, __LINE__);
 		load_replay(data_loading::make_replay_file_reader(file_r), initial_processing);
 	}
 	void load_replay_data(uint8_t* data, size_t data_size, bool initial_processing = true) {

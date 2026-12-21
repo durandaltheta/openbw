@@ -208,11 +208,16 @@ struct paged_reader {
 
 template<bool default_little_endian = true>
 struct file_reader {
+    const char* source=nullptr;
+    int line = 0;
 	a_string filename;
 	FILE* f = nullptr;
 	file_reader() = default;
-	explicit file_reader(a_string filename) {
-		open(std::move(filename));
+	explicit file_reader(a_string filename, const char* s, int l) :
+	    source(s),
+	    line(l)
+	{
+		open(std::move(filename), line);
 	}
 	~file_reader() {
 		if (f) fclose(f);
@@ -228,10 +233,10 @@ struct file_reader {
 		return *this;
 	}
 
-	void open(a_string filename) {
+	void open(a_string filename, int line) {
 		if (f) fclose(f);
 		f = fopen(filename.c_str(), "rb");
-		if (!f) error("file_reader: failed to open %s for reading", filename.c_str());
+		if (!f) error("file_reader: failed to open %s for reading in source %s on line %d", filename.c_str(), source, line);
 		this->filename = std::move(filename);
 	}
 
@@ -1286,7 +1291,7 @@ struct mpq_file {
 	file_reader_T file;
 	paged_reader<file_reader_T> paged;
 	mpq_archive_reader<paged_reader<file_reader_T>> mpq;
-	explicit mpq_file(a_string filename) : file(std::move(filename)), paged(file), mpq(paged) {}
+	explicit mpq_file(a_string filename, const char* s, int l) : file(std::move(filename), s, l), paged(file), mpq(paged) {}
 	void operator()(a_vector<uint8_t>& dst, a_string filename) {
 		auto file_r = mpq.open(std::move(filename));
 		size_t len = file_r.size();
@@ -1301,7 +1306,7 @@ struct data_files_loader {
 	a_list<mpq_file_T> mpqs;
 
 	void add_mpq_file(a_string filename) {
-		mpqs.emplace_back(std::move(filename));
+		mpqs.emplace_back(std::move(filename), __FILE__, __LINE__);
 	}
 
 	void operator()(a_vector<uint8_t>& dst, a_string filename) {

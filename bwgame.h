@@ -21456,7 +21456,7 @@ struct game_load_functions : state_functions {
 	};
 
 	void load_map_file(a_string filename, std::function<void()> setup_f = {}, bool initial_processing = true) {
-		load_map(data_loading::mpq_file<>(std::move(filename)), std::move(setup_f), initial_processing);
+		load_map(data_loading::mpq_file<>(std::move(filename),__FILE__,__LINE__), std::move(setup_f), initial_processing);
 	}
 
 	template<typename load_data_file_F>
