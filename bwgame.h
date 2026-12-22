@@ -23,23 +23,6 @@
 
 namespace bwgame {
 
-// Complete context so coroutine methods can schedule without needing
-// the full game_player definition (which appears later in the header).
-struct hce_context {
-    std::unique_ptr<hce::lifecycle> lifecycle = hce::initialize();
-
-    struct worker {
-        hce::awt<void> schedule(hce::co<void> c) {
-            return sch.schedule(std::move(c));
-        }
-
-        hce::scheduler& sch = 
-            hce::service<hce::scheduler::global>::get().get_scheduler();
-    };
-
-    worker main_wkr;
-};
-
 static const std::array<unsigned int, 64> tan_table = {
 	7, 13, 19, 26, 32, 38, 45, 51, 58, 65, 71, 78, 85, 92,
 	99, 107, 114, 122, 129, 137, 146, 154, 163, 172, 181,
@@ -371,11 +354,8 @@ struct state_functions {
 	const game_state& game_st = *st.game;
 
 	explicit state_functions(state& st) : st(st) {}
-	state_functions(state_functions&& n) : st(n.st), hce_ctx(n.hce_ctx) {}
-	state_functions(const state_functions& n) : st(n.st), hce_ctx(n.hce_ctx) {}
-
-	// Set by game_player so non-coroutine callers (replay/sync) can drive frames.
-	hce_context* hce_ctx = nullptr;
+	state_functions(state_functions&& n) : st(n.st) {}
+	state_functions(const state_functions& n) : st(n.st) {}
 
 	bool update_tiles = false;
 	flingy_t* iscript_flingy = nullptr;
@@ -12502,7 +12482,7 @@ struct state_functions {
 	}
 
 	// Coroutine wrapper so the sprite update can be scheduled on the threadpool.
-	hce::co<void> update_unit_sprite_co(hce_context& /*ctx*/, unit_t* u) {
+	hce::co<void> update_unit_sprite_co(unit_t* u) {
 		update_unit_sprite(u);
 		co_return;
 	}
@@ -12835,7 +12815,7 @@ struct state_functions {
 		}
 	}
 
-    hce::co<void> update_dead_unit(hce_context& ctx, unit_t* u) {
+    hce::co<void> update_dead_unit(unit_t* u) {
 		if (u->sprite) {
 			if (us_hidden(u)) {
 				destroy_sprite(u->sprite);
@@ -12851,7 +12831,7 @@ struct state_functions {
 			if (update_tiles && st.players[u->owner].controller == player_t::controller_occupied) {
 				reveal_sight_at(u->sprite->position, 1, st.shared_vision[u->owner], u_flying(u));
 			}
-			co_await ctx.main_wkr.schedule(update_unit_sprite_co(ctx, u));
+			co_await hce::schedule(update_unit_sprite_co(u));
 		} else {
 			while (!u->order_queue.empty()) {
 				remove_queued_order(u, &u->order_queue.front());
@@ -12913,7 +12893,7 @@ struct state_functions {
 		}
 	}
 
-    hce::co<void> update_units(hce_context& ctx) {
+    hce::co<void> update_units() {
 		--st.order_timer_counter;
 		if (!st.order_timer_counter) {
 			st.order_timer_counter = 150;
@@ -12944,7 +12924,7 @@ struct state_functions {
 				unit_t* u = &*i++;
 				iscript_flingy = u;
 				iscript_unit = u;
-				awts.push_back(hce::threadpool::schedule(update_dead_unit(ctx, u)));
+				awts.push_back(hce::threadpool::schedule(update_dead_unit(u)));
 			}
 			for (auto& awt : awts) co_await std::move(awt);
 		}
@@ -13035,7 +13015,7 @@ struct state_functions {
 		{
 			std::vector<hce::awt<void>> awts;
 			for (unit_t* u : ptr(st.visible_units)) {
-				awts.push_back(hce::threadpool::schedule(update_unit_sprite_co(ctx, u)));
+				awts.push_back(hce::threadpool::schedule(update_unit_sprite_co(u)));
 				if (u_cloaked(u) || u_requires_detector(u)) {
 					u->cloak_counter = 0;
 					if (u->secondary_order_timer) --u->secondary_order_timer;
@@ -13104,7 +13084,7 @@ struct state_functions {
 		co_return;
 	}
 
-	hce::co<void> update_bullets(hce_context& ctx) {
+	hce::co<void> update_bullets() {
 		// Sprite visibility + iscript are per-bullet and independent → threadpool.
 		{
 			std::vector<hce::awt<void>> awts;
@@ -13205,7 +13185,7 @@ struct state_functions {
 		return false;
 	}
 
-    hce::co<void> update_thingy(hce_context& /*ctx*/, thingy_t* t) {
+    hce::co<void> update_thingy(thingy_t* t) {
 		if (sprite_is_doodad(t->sprite->sprite_type)) {
 		    set_sprite_visibility(t->sprite, ~0); 
         } else if (!us_hidden(t)) {
@@ -13221,18 +13201,18 @@ struct state_functions {
 		co_return;
 	}
 
-    hce::co<void> update_thingies(hce_context& ctx) {
+    hce::co<void> update_thingies() {
 		// Thingies are mostly independent iscript work → threadpool
 		std::vector<hce::awt<void>> awts;
 		for (auto i = st.active_thingies.begin(); i != st.active_thingies.end();) {
 			thingy_t* t = &*i++;
-			awts.push_back(hce::threadpool::schedule(update_thingy(ctx, t)));
+			awts.push_back(hce::threadpool::schedule(update_thingy(t)));
 		}
 		for (auto& awt : awts) co_await std::move(awt);
 		co_return;
 	}
 
-    hce::co<void> recede_creep(hce_context& /*ctx*/) {
+    hce::co<void> recede_creep() {
 		if (st.creep_life.recede_timer) {
 			--st.creep_life.recede_timer;
 			co_return;
@@ -13304,7 +13284,7 @@ struct state_functions {
 		}
 	}
 
-	hce::co<void> update_tiles_co(hce_context& /*ctx*/) {
+	hce::co<void> update_tiles_co() {
 		if (st.update_tiles_countdown == 0) st.update_tiles_countdown = 100;
 		--st.update_tiles_countdown;
 		update_tiles = st.update_tiles_countdown == 0;
@@ -13317,15 +13297,15 @@ struct state_functions {
 		co_return;
     }
 
-    hce::co<void> process_frame(hce_context& ctx) {
+    hce::co<void> process_frame() {
 		// Phase order is preserved for determinism.
 		// main_wkr is intentionally serialized; parallel work inside phases 
 		// uses the threadpool.
-		co_await ctx.main_wkr.schedule(recede_creep(ctx));
-		co_await ctx.main_wkr.schedule(update_tiles_co(ctx));
-		co_await ctx.main_wkr.schedule(update_units(ctx));
-		co_await ctx.main_wkr.schedule(update_bullets(ctx));
-		co_await ctx.main_wkr.schedule(update_thingies(ctx));
+		co_await hce::schedule(recede_creep());
+		co_await hce::schedule(update_tiles_co());
+		co_await hce::schedule(update_units());
+		co_await hce::schedule(update_bullets());
+		co_await hce::schedule(update_thingies());
 		co_return;
 	}
 
@@ -13414,20 +13394,12 @@ struct state_functions {
 		}
 	}
 
-    hce::co<void> next_frame(hce_context& ctx) {
+    hce::co<void> next_frame() {
 		++st.current_frame;
-		co_await ctx.main_wkr.schedule(process_frame(ctx));
+		co_await hce::schedule(process_frame());
 		// Triggers stay sequential (they can eliminate players, clear lists, etc.)
 		process_triggers();
 		co_return;
-	}
-
-	// Non-coroutine entry used by replay_functions / sync_functions / BWAPI.
-	// Requires hce_ctx to have been set (game_player does this).
-	void next_frame() {
-		if (!hce_ctx) error("next_frame: hce_ctx not set");
-		auto awt = hce_ctx->main_wkr.schedule(next_frame(*hce_ctx));
-		(void)awt; // destructor blocks until the frame completes
 	}
 
 	int lcg_rand(int source) {
@@ -22582,7 +22554,6 @@ private:
 	std::unique_ptr<game_state> uptr_game_st;
 	std::unique_ptr<state> uptr_st;
 	optional<state_functions> opt_funcs;
-	hce_context hce_ctx;
 public:
 	game_player() = default;
 
@@ -22612,19 +22583,15 @@ public:
 		game_load_functions game_load_funcs(st());
 		game_load_funcs.load_map_file(std::move(filename), {}, initial_processing);
 	}
-	void next_frame() {
+    hce::co<void> next_frame() {
 		if (!opt_funcs) error("game_player: not initialized");
 		// Schedule the frame coroutine on the serialized main worker.
 		// The awaitable destructor blocks the calling thread until the frame completes.
-		auto awt = hce_ctx.main_wkr.schedule(funcs().next_frame(hce_ctx));
-		(void)awt;
+		co_await hce::schedule(funcs().next_frame());
+		co_return;
 	}
-	// Public access for hce::module and other cooperative drivers.
-	hce_context& context() { return hce_ctx; }
-	const hce_context& context() const { return hce_ctx; }
 	void set_st(state& st) {
 		opt_funcs.emplace(st);
-		opt_funcs->hce_ctx = &hce_ctx;
 	}
 	state_functions& funcs() {
 		return *opt_funcs;

@@ -47,7 +47,6 @@ struct openbw_module : hce::module {
 			co_await ctx->evt.send(evt_map_loaded{});
 		}
 
-		auto& hce = player_.context();
 		while (true) {
 			command c;
 			co_await ctx->cmd.recv(c);
@@ -62,7 +61,7 @@ struct openbw_module : hce::module {
 				continue;
 			}
 			if (std::holds_alternative<cmd_next_frame>(c)) {
-				co_await hce.main_wkr.schedule(player_.funcs().next_frame(hce));
+				co_await hce::schedule(player_.funcs().next_frame());
 				co_await ctx->evt.send(evt_frame_done{ player_.st().current_frame });
 				continue;
 			}
